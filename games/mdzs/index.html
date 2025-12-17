@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>LWJ Piakk - MDZS Game</title>
+    <link rel="stylesheet" href="../../styles/game-common.css">
+    <style>
+        body {
+            background: linear-gradient(135deg, #1e3c72, #2a5298);
+        }
+        .score-display {
+            border-color: #4a90d9;
+        }
+    </style>
+</head>
+<body>
+    <div class="game-container">
+        <canvas id="gameCanvas"></canvas>
+        
+        <div class="ui-overlay">
+            <a href="../../index.html" class="back-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M19 12H5M12 19l-7-7 7-7"/>
+                </svg>
+                Back
+            </a>
+            <div class="score-display">
+                <span class="score-icon">👋</span>
+                <span id="hitCount">0</span>
+            </div>
+        </div>
+        
+        <div class="instructions" id="instructions">
+            Click/Tap on Lan Wangji to hit him!
+        </div>
+    </div>
+    
+    <script src="game.js"></script>
+</body>
+</html>

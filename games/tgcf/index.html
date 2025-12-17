@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Xie Lian Sword - TGCF Game</title>
+    <link rel="stylesheet" href="../../styles/game-common.css">
+    <style>
+        body {
+            background: linear-gradient(135deg, #8e2de2, #4a00e0);
+        }
+        .score-display {
+            border-color: #a855f7;
+        }
+        .top-right-icon {
+            position: absolute;
+            top: 10px;
+            right: 120px;
+            width: 40px;
+            height: 40px;
+            z-index: 100;
+        }
+    </style>
+</head>
+<body>
+    <div class="game-container">
+        <canvas id="gameCanvas"></canvas>
+        
+        <div class="ui-overlay">
+            <a href="../../index.html" class="back-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M19 12H5M12 19l-7-7 7-7"/>
+                </svg>
+                Back
+            </a>
+            <div class="score-display">
+                <span class="score-icon">⚔️</span>
+                <span id="score">0</span>
+            </div>
+        </div>
+        
+        <img src="assets/baiwuxiang_resized.png" alt="" class="top-right-icon" id="topRightIcon">
+        
+        <div class="touch-controls" id="touchControls">
+            <div class="control-group">
+                <button class="touch-btn" id="btnLeft">◀</button>
+                <button class="touch-btn" id="btnRight">▶</button>
+            </div>
+            <div></div>
+        </div>
+        
+        <div class="instructions" id="instructions">
+            A/D or ◀▶ to move<br>
+            Catch falling swords... if you dare!
+        </div>
+    </div>
+    
+    <script src="game.js"></script>
+</body>
+</html>
