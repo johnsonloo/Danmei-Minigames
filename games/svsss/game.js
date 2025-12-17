@@ -60,6 +60,15 @@ const keys = {
     jump: false
 };
 
+// Swipe/drag input (mobile)
+let dragActive = false;
+let activeTouchId = null;
+let dragX = null;
+let swipeStartX = 0;
+let swipeStartY = 0;
+let swipeConsumedJump = false;
+let jumpQueued = false;
+
 // Load images
 const characterImg = new Image();
 const foodImg = new Image();
@@ -125,23 +134,32 @@ function spawnFoods() {
 function update() {
     const now = performance.now();
     
-    // Handle input
-    if (keys.left) {
-        character.x -= moveSpeed;
-        character.facing = 'left';
-    }
-    if (keys.right) {
-        character.x += moveSpeed;
-        character.facing = 'right';
+    // Handle input (drag has priority over buttons/keys)
+    if (dragActive && dragX !== null) {
+        const targetX = dragX - charW / 2;
+        const prevX = character.x;
+        character.x = targetX;
+        if (character.x < prevX) character.facing = 'left';
+        if (character.x > prevX) character.facing = 'right';
+    } else {
+        if (keys.left) {
+            character.x -= moveSpeed;
+            character.facing = 'left';
+        }
+        if (keys.right) {
+            character.x += moveSpeed;
+            character.facing = 'right';
+        }
     }
     
     // Clamp position
     character.x = Math.max(0, Math.min(viewW - charW, character.x));
     
-    // Jump
-    if (keys.jump && character.onGround) {
+    // Jump (button/keyboard or swipe-up)
+    if ((keys.jump || jumpQueued) && character.onGround) {
         character.vy = -jumpPower;
         character.onGround = false;
+        jumpQueued = false;
     }
     
     // Gravity
@@ -327,6 +345,76 @@ function addTouchHandlers(btn, key) {
 addTouchHandlers(btnLeft, 'left');
 addTouchHandlers(btnRight, 'right');
 addTouchHandlers(btnJump, 'jump');
+
+// Swipe/drag controls on the canvas:
+// - Drag left/right to move
+// - Swipe up to jump
+function getCanvasTouchPos(touch) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+        x: touch.clientX - rect.left,
+        y: touch.clientY - rect.top
+    };
+}
+
+canvas.addEventListener('touchstart', (e) => {
+    if (!e.changedTouches || e.changedTouches.length === 0) return;
+    const touch = e.changedTouches[0];
+    activeTouchId = touch.identifier;
+    const pos = getCanvasTouchPos(touch);
+    swipeStartX = pos.x;
+    swipeStartY = pos.y;
+    dragX = pos.x;
+    dragActive = true;
+    swipeConsumedJump = false;
+    e.preventDefault();
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+    if (!dragActive || activeTouchId === null) return;
+    const touches = e.changedTouches;
+    if (!touches) return;
+
+    let relevantTouch = null;
+    for (let i = 0; i < touches.length; i++) {
+        if (touches[i].identifier === activeTouchId) {
+            relevantTouch = touches[i];
+            break;
+        }
+    }
+    if (!relevantTouch) return;
+
+    const pos = getCanvasTouchPos(relevantTouch);
+    dragX = pos.x;
+
+    // Swipe-up jump detection
+    const dy = swipeStartY - pos.y;
+    const dx = pos.x - swipeStartX;
+    const minSwipeUp = viewH * 0.10;
+    const maxSideDrift = viewW * 0.12;
+    if (!swipeConsumedJump && dy > minSwipeUp && Math.abs(dx) < maxSideDrift) {
+        jumpQueued = true;
+        swipeConsumedJump = true;
+    }
+
+    e.preventDefault();
+}, { passive: false });
+
+function endCanvasTouch(e) {
+    if (!e.changedTouches) return;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === activeTouchId) {
+            dragActive = false;
+            activeTouchId = null;
+            dragX = null;
+            swipeConsumedJump = false;
+            break;
+        }
+    }
+}
+
+canvas.addEventListener('touchend', endCanvasTouch, { passive: true });
+canvas.addEventListener('touchcancel', endCanvasTouch, { passive: true });
 
 // Prevent context menu on touch controls
 document.querySelectorAll('.touch-btn').forEach(btn => {

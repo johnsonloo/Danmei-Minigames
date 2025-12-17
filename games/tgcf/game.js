@@ -47,6 +47,11 @@ const keys = {
     right: false
 };
 
+// Swipe/drag input (mobile)
+let dragActive = false;
+let activeTouchId = null;
+let dragX = null;
+
 // Load images
 const characterImg = new Image();
 const objectImg = new Image();
@@ -109,12 +114,16 @@ function spawnObject() {
 function update() {
     const now = performance.now();
     
-    // Handle input
-    if (keys.left) {
-        charX = Math.max(0, charX - moveStep);
-    }
-    if (keys.right) {
-        charX = Math.min(viewW - charW, charX + moveStep);
+    // Handle input (drag has priority over buttons/keys)
+    if (dragActive && dragX !== null) {
+        charX = Math.max(0, Math.min(viewW - charW, dragX - charW / 2));
+    } else {
+        if (keys.left) {
+            charX = Math.max(0, charX - moveStep);
+        }
+        if (keys.right) {
+            charX = Math.min(viewW - charW, charX + moveStep);
+        }
     }
     
     // Spawn new objects randomly
@@ -259,6 +268,59 @@ function addTouchHandlers(btn, key) {
 
 addTouchHandlers(btnLeft, 'left');
 addTouchHandlers(btnRight, 'right');
+
+// Swipe/drag controls on the canvas: drag left/right to move
+function getCanvasTouchPos(touch) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+        x: touch.clientX - rect.left,
+        y: touch.clientY - rect.top
+    };
+}
+
+canvas.addEventListener('touchstart', (e) => {
+    if (!e.changedTouches || e.changedTouches.length === 0) return;
+    const touch = e.changedTouches[0];
+    activeTouchId = touch.identifier;
+    const pos = getCanvasTouchPos(touch);
+    dragX = pos.x;
+    dragActive = true;
+    e.preventDefault();
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+    if (!dragActive || activeTouchId === null) return;
+    const touches = e.changedTouches;
+    if (!touches) return;
+
+    let relevantTouch = null;
+    for (let i = 0; i < touches.length; i++) {
+        if (touches[i].identifier === activeTouchId) {
+            relevantTouch = touches[i];
+            break;
+        }
+    }
+    if (!relevantTouch) return;
+
+    const pos = getCanvasTouchPos(relevantTouch);
+    dragX = pos.x;
+    e.preventDefault();
+}, { passive: false });
+
+function endCanvasTouch(e) {
+    if (!e.changedTouches) return;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === activeTouchId) {
+            dragActive = false;
+            activeTouchId = null;
+            dragX = null;
+            break;
+        }
+    }
+}
+
+canvas.addEventListener('touchend', endCanvasTouch, { passive: true });
+canvas.addEventListener('touchcancel', endCanvasTouch, { passive: true });
 
 // Prevent context menu on touch controls
 document.querySelectorAll('.touch-btn').forEach(btn => {
