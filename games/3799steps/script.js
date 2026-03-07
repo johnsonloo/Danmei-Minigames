@@ -29,6 +29,36 @@ function resizeCanvas() {
   ctx.scale(dpr, dpr);
   viewW = w;
   viewH = h;
+  slabCache.clear();
+  stepStyleCache.clear();
+  // Clear only transient mid-air particles (they're brief animations that will re-spawn naturally)
+  bloodDrops.length = 0;
+  bloodSplats.length = 0;
+  bloodDrips.length = 0;
+  // Save old step dimensions BEFORE recomputing so we can scale stored blood proportionally
+  const oldStepW = stepW;
+  const oldStepH = stepH;
+  // Recompute responsive step dimensions on resize
+  computeStepDimensions();
+  // Scale all stored blood pixel sizes to match the new stepW/stepH
+  // (positions ox/oy are already normalized 0-1, only absolute size values need scaling)
+  if (oldStepW > 0 && oldStepH > 0 && (stepW !== oldStepW || stepH !== oldStepH)) {
+    const wScale = stepW / oldStepW;
+    const hScale = stepH / oldStepH;
+    for (const [, record] of stepBlood) {
+      for (const s of record.splats) {
+        s.size *= wScale;
+        for (const pc of (s.piecesData || [])) {
+          pc.rx *= wScale; pc.ry *= wScale;
+          pc.rW *= wScale; pc.rH *= wScale;
+        }
+      }
+      for (const d of record.drips) {
+        d.length *= hScale;
+        d.width *= wScale;
+      }
+    }
+  }
   draw();
 }
 window.addEventListener('resize', resizeCanvas);
@@ -44,6 +74,31 @@ let margin = 60;
 const offsetX = 10;
 let viewW = canvas.width;
 let viewH = canvas.height;
+
+// Responsive step dimensions – keeps stairs proportional on mobile & desktop.
+// Mobile (<= 600px wide): stairs fill ~32% of screen width for comfortable visibility.
+// Tablet (600-1024px): smooth transition between mobile and desktop sizes.
+// Desktop (> 1024px): cap width so stairs aren't enormous on wide monitors.
+function computeStepDimensions() {
+  const MIN_STEP_W = 80;
+  const MAX_STEP_W = 300;
+  let ratio;
+  if (viewW <= 600) {
+    ratio = 0.32;              // mobile – generous proportion
+  } else if (viewW <= 1024) {
+    // lerp from 0.32 down to 0.22
+    const t = (viewW - 600) / (1024 - 600);
+    ratio = 0.32 - t * (0.32 - 0.22);
+  } else {
+    ratio = 0.18;              // desktop – larger slabs
+  }
+  stepW = Math.max(MIN_STEP_W, Math.min(MAX_STEP_W, Math.floor(viewW * ratio)));
+  // Keep step height proportional to width for consistent block look
+  stepH = Math.max(30, Math.floor(stepW * 0.45));
+  margin = Math.max(20, Math.floor(Math.min(viewW, viewH) * 0.04));
+}
+// Initial computation
+computeStepDimensions();
 
 // Game state
 let stepPos = 0;
@@ -70,61 +125,137 @@ const slabCache = new Map();
 function getSlabShape(i) {
   if (slabCache.has(i)) return slabCache.get(i);
   const rand = mulberry32(STONE_GLOBAL_SEED + 100000 + i);
-  const verts = [];
-  const count = 4 + Math.floor(rand() * 3); // 4..6 vertices across width
-  for (let v = 0; v < count; v++) {
-    const x = Math.floor((v / (count - 1)) * stepW);
-    // backness controls how far toward the back edge this vertex sits (0..1)
-    // make middle vertices more likely to be back (irregular)
-    const jitter = (rand() - 0.5) * 0.6;
-    const b = Math.max(0, Math.min(1, 0.4 + (rand() * 0.8) + jitter));
-    verts.push({ x, b });
+
+  // Each slab is a proper isometric parallelogram block.
+  // Irregularity comes from small Y bumps along each edge (like natural stone).
+  // x is normalized 0..1 across step width; yBump is a fraction of depth/height.
+
+  // Helper to generate an edge with N points and subtle bumps
+  function makeEdge(count, bumpScale) {
+    const edge = [];
+    for (let v = 0; v < count; v++) {
+      let x = v / (count - 1);
+      if (v > 0 && v < count - 1) {
+        x += (rand() - 0.5) * (1.0 / count) * 0.3;
+      }
+      x = Math.max(0, Math.min(1, x));
+      const yBump = (rand() - 0.5) * bumpScale;
+      edge.push({ x, yBump });
+    }
+    edge[0].x = 0;
+    edge[count - 1].x = 1;
+    return edge;
   }
-  slabCache.set(i, verts);
-  return verts;
+
+  const frontEdge  = makeEdge(6 + Math.floor(rand() * 4), 0.06);
+  const backEdge   = makeEdge(5 + Math.floor(rand() * 4), 0.06);
+  // Bottom edge bumps only go downward (positive) so slab always fills its slot
+  const bottomEdgeRaw = makeEdge(5 + Math.floor(rand() * 4), 0.06);
+  const bottomEdge = bottomEdgeRaw.map(v => ({ x: v.x, yBump: Math.abs(v.yBump) }));
+
+  // No height variation - steps fill exactly their vertical slot (no gaps)
+  const heightVar = 1.0;
+
+  const result = { frontEdge, backEdge, bottomEdge, heightVar };
+  slabCache.set(i, result);
+  return result;
 }
 
 function getStepStyle(i) {
   if (stepStyleCache.has(i)) return stepStyleCache.get(i);
   const rand = mulberry32(STONE_GLOBAL_SEED + i);
-  const alpha = 0.9 + rand() * 0.2; // slight brightness variation
-  const mossCount = Math.floor(rand() * 3); // 0..2 moss patches
+  const alpha = 0.9 + rand() * 0.2;
+
+  // Stone base color (grayscale)
+  const grayBase = 130 + Math.floor(rand() * 50);
+  const stoneColor = { r: grayBase, g: grayBase, b: grayBase };
+
+  // Color patches for surface variation (lighter/darker spots)
+  const patchCount = 3 + Math.floor(rand() * 5);
+  const patches = [];
+  for (let p = 0; p < patchCount; p++) {
+    patches.push({
+      ox: rand(), oy: rand(),
+      w: 0.08 + rand() * 0.25, h: 0.06 + rand() * 0.2,
+      bright: (rand() - 0.5) * 40, a: 0.15 + rand() * 0.25
+    });
+  }
+
+  // Cracks: thin dark lines across stone surface
+  const crackCount = 1 + Math.floor(rand() * 4);
+  const cracks = [];
+  for (let c = 0; c < crackCount; c++) {
+    const startX = rand(), startY = rand();
+    const segments = 2 + Math.floor(rand() * 4);
+    const segs = [];
+    let cx = startX, cy = startY;
+    for (let s = 0; s < segments; s++) {
+      cx += (rand() - 0.4) * 0.3;
+      cy += (rand() - 0.4) * 0.25;
+      segs.push({ x: Math.max(0, Math.min(1, cx)), y: Math.max(0, Math.min(1, cy)) });
+    }
+    cracks.push({ startX, startY, segs, lineW: 0.5 + rand() * 1.5, a: 0.2 + rand() * 0.4 });
+  }
+
+  // Mineral veins (lighter colored lines)
+  const veinCount = Math.floor(rand() * 3);
+  const veins = [];
+  for (let v = 0; v < veinCount; v++) {
+    const startX = rand(), startY = rand();
+    const segments = 2 + Math.floor(rand() * 3);
+    const segs = [];
+    let vx = startX, vy = startY;
+    for (let s = 0; s < segments; s++) {
+      vx += (rand() - 0.5) * 0.35;
+      vy += (rand() - 0.5) * 0.3;
+      segs.push({ x: Math.max(0, Math.min(1, vx)), y: Math.max(0, Math.min(1, vy)) });
+    }
+    veins.push({ startX, startY, segs, lineW: 0.8 + rand() * 1.2, bright: 20 + rand() * 30, a: 0.15 + rand() * 0.3 });
+  }
+
+  // Speckles (tiny dots for stone grain texture)
+  const speckleCount = 8 + Math.floor(rand() * 15);
+  const speckles = [];
+  for (let s = 0; s < speckleCount; s++) {
+    speckles.push({ ox: rand(), oy: rand(), r: 0.5 + rand() * 2, bright: (rand() - 0.5) * 50, a: 0.1 + rand() * 0.25 });
+  }
+
+  // Moss patches (subtle, small lichen spots)
+  const mossCount = rand() < 0.4 ? 1 : 0; // only ~40% of steps get moss
   const moss = [];
   for (let m = 0; m < mossCount; m++) {
-    const ox = 0.1 + rand() * 0.8; // across step width
-    const oy = -0.18 + rand() * 0.18; // on top face area (slightly negative into top)
-    const w = Math.max(8, Math.floor((rand() * 0.6 + 0.4) * stepW * 0.18));
-    const h = Math.max(4, Math.floor(w * (0.4 + rand() * 0.8)));
-    const g = Math.floor(70 + rand() * 90);
-    const colorBase = `rgba(30,${g},20,`;
-    // generate few small ellipse pieces for organic moss
+    const ox = 0.1 + rand() * 0.8;
+    const oy = 0.2 + rand() * 0.6;
+    const w = Math.max(2, Math.floor((rand() * 0.4 + 0.2) * stepW * 0.04));
+    const h = Math.max(2, Math.floor(w * (0.5 + rand() * 0.5)));
+    const g = Math.floor(60 + rand() * 50);
+    const colorBase = `rgba(40,${g},30,`;
     const pieces = [];
-    const piecesCount = 2 + Math.floor(rand() * 3);
+    const piecesCount = 1 + Math.floor(rand() * 2);
     for (let pi = 0; pi < piecesCount; pi++) {
-      const rx = (rand() - 0.5) * w * 0.6;
-      const ry = (rand() - 0.5) * h * 0.5;
-      const pw = Math.max(3, Math.floor(w * (0.35 + rand() * 0.8)));
-      const ph = Math.max(2, Math.floor(pw * (0.4 + rand() * 0.9)));
-      const angle = rand() * Math.PI;
-      const pa = 0.45 + rand() * 0.45;
-      pieces.push({ rx, ry, pw, ph, angle, pa });
+      pieces.push({
+        rx: (rand() - 0.5) * w * 0.5, ry: (rand() - 0.5) * h * 0.5,
+        pw: Math.max(1, Math.floor(w * (0.3 + rand() * 0.5))),
+        ph: Math.max(1, Math.floor(w * (0.2 + rand() * 0.4))),
+        angle: rand() * Math.PI, pa: 0.2 + rand() * 0.2
+      });
     }
-    moss.push({ ox, oy, w, h, colorBase, alpha: 0.6 + rand() * 0.25, pieces });
+    moss.push({ ox, oy, w, h, colorBase, alpha: 0.25 + rand() * 0.15, pieces });
   }
-  // chips/cracks for front face
+
+  // Chips for front face (normalized coords)
   const chipCount = Math.floor(rand() * 2);
   const chips = [];
   for (let c = 0; c < chipCount; c++) {
-    const x = Math.floor(rand() * stepW * 0.9);
-    const y = Math.floor(rand() * stepH * 0.9);
-    const w = Math.max(4, Math.floor(rand() * stepW * 0.28));
-    const h = Math.max(2, Math.floor(rand() * stepH * 0.28));
-    // choose triangle or arc chip
-    const type = rand() > 0.5 ? 'tri' : 'arc';
-    const rot = rand() * Math.PI;
-    chips.push({ x, y, w, h, alpha: 0.35 + rand() * 0.5, type, rot });
+    chips.push({
+      x: rand(), y: rand(),
+      w: 0.05 + rand() * 0.18, h: 0.04 + rand() * 0.15,
+      alpha: 0.25 + rand() * 0.4,
+      type: rand() > 0.5 ? 'tri' : 'arc', rot: rand() * Math.PI
+    });
   }
-  const style = { alpha, moss, chips };
+
+  const style = { alpha, stoneColor, patches, cracks, veins, speckles, moss, chips };
   stepStyleCache.set(i, style);
   return style;
 }
@@ -263,10 +394,7 @@ function updateDebugInfo() {
 
 
 function draw() {
-  // Dynamically scale step size and margin for mobile
-  stepW = Math.max(60, Math.floor(viewW / 6));
-  stepH = Math.max(30, Math.floor(viewH / 16));
-  margin = Math.max(20, Math.floor(viewH / 20));
+  // Step dimensions are computed in computeStepDimensions() on resize
 
   if (!assetsLoaded && !assetsFailed) {
     showLoadingScreen();
@@ -312,133 +440,230 @@ function draw() {
     if (screenX > -stepW && screenX < viewW + stepW &&
         screenY > -stepH && screenY < viewH + stepH) {
 
-      // Draw 3D step (isometric perspective)
-      const depth = Math.max(8, Math.floor(stepW / 8)); // 3D depth
-      
-      // Draw slab shape (irregular top polygon) and front face
+      // Draw 3D step as proper isometric parallelogram block with stone texture
+      const depth = Math.max(8, Math.floor(stepW / 8));
       const slab = getSlabShape(i);
-      // compute top vertex screen positions (project backness into -depth offset)
-      const topVerts = slab.map(v => {
-        const vx = stepXY.x + v.x;
-        const vy = stepXY.y - (v.b * depth);
-        return { vx, vy };
-      });
+      const style = getStepStyle(i);
+      const effStepH = Math.floor(stepH * slab.heightVar);
+      const sc = style.stoneColor;
+      const iBright = i === stepPos ? 15 : 0;
 
-      // draw top polygon textured if possible
-      if (STEP_STYLE_TEXTURE && stepPattern) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(topVerts[0].vx - camX, topVerts[0].vy - camY);
-        for (let t = 1; t < topVerts.length; t++) {
-          ctx.lineTo(topVerts[t].vx - camX, topVerts[t].vy - camY);
-        }
-        ctx.closePath();
-        ctx.fillStyle = stepPattern;
-        ctx.fill();
-        // draw moss patches positioned on polygon bounding area
-        const style = getStepStyle(i);
-        for (let mi = 0; mi < style.moss.length; mi++) {
-          const m = style.moss[mi];
-          // position relative to slab local coords
-          const localX = stepXY.x + (m.ox * stepW);
-          // approximate localY by interpolating along topVerts between front and back
-          const frontY = stepXY.y;
-          const backY = stepXY.y - depth;
-          const localY = frontY + (m.oy * (backY - frontY));
-          const sx = localX - camX;
-          const sy = localY - camY;
-          for (let pi = 0; pi < m.pieces.length; pi++) {
-            const pc = m.pieces[pi];
-            ctx.beginPath();
-            ctx.fillStyle = m.color + (pc.pa * m.alpha * style.alpha) + ')';
-            ctx.ellipse(sx + pc.rx, sy + pc.ry, pc.pw, pc.ph, pc.angle, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-        ctx.restore();
-      } else {
-        // fallback: draw simple top polygon with plain fill
-        ctx.fillStyle = i === stepPos ? '#909090' : '#707070';
-        ctx.beginPath();
-        ctx.moveTo(topVerts[0].vx - camX, topVerts[0].vy - camY);
-        for (let t = 1; t < topVerts.length; t++) ctx.lineTo(topVerts[t].vx - camX, topVerts[t].vy - camY);
-        ctx.closePath();
-        ctx.fill();
-      }
-      // front polygon: use topVerts and step front baseline to create front face polygon
-      const frontVerts = [];
-      for (let v = topVerts.length - 1; v >= 0; v--) {
-        // for each top vertex, create corresponding bottom vertex at front face y
-        const vx = topVerts[v].vx;
-        const vy = stepXY.y + stepH;
-        frontVerts.push({ vx, vy });
-      }
-      // draw front polygon shaded darker
-      ctx.fillStyle = i === stepPos ? '#606060' : '#3a3a3a';
+      // Isometric parallelogram corners:
+      //   Front-left:  (stepXY.x, stepXY.y)
+      //   Front-right: (stepXY.x + stepW, stepXY.y)
+      //   Back-left:   (stepXY.x + depth, stepXY.y - depth)
+      //   Back-right:  (stepXY.x + stepW + depth, stepXY.y - depth)
+      // Each edge has subtle Y bumps for stone irregularity.
+
+      const frontEdgePts = slab.frontEdge.map(v => ({
+        sx: stepXY.x + v.x * stepW - camX,
+        sy: stepXY.y + v.yBump * depth - camY
+      }));
+      const backEdgePts = slab.backEdge.map(v => ({
+        sx: stepXY.x + depth + v.x * stepW - camX,
+        sy: stepXY.y - depth + v.yBump * depth - camY
+      }));
+      const bottomEdgePts = slab.bottomEdge.map(v => ({
+        sx: stepXY.x + v.x * stepW - camX,
+        sy: stepXY.y + effStepH + v.yBump * effStepH - camY
+      }));
+
+      // Shorthand for corner points
+      const fFirst = frontEdgePts[0];
+      const fLast = frontEdgePts[frontEdgePts.length - 1];
+      const bFirst = backEdgePts[0];
+      const bLast = backEdgePts[backEdgePts.length - 1];
+      const btLast = bottomEdgePts[bottomEdgePts.length - 1];
+
+      // --- TOP FACE (parallelogram with bumps) ---
+      ctx.save();
       ctx.beginPath();
-      ctx.moveTo(frontVerts[0].vx - camX, frontVerts[0].vy - camY);
-      for (let t = 1; t < frontVerts.length; t++) ctx.lineTo(frontVerts[t].vx - camX, frontVerts[t].vy - camY);
-      // close back to top front edge
-      for (let t = 0; t < topVerts.length; t++) ctx.lineTo(topVerts[t].vx - camX, topVerts[t].vy - camY);
+      ctx.moveTo(fFirst.sx, fFirst.sy);
+      for (let t = 1; t < frontEdgePts.length; t++) ctx.lineTo(frontEdgePts[t].sx, frontEdgePts[t].sy);
+      ctx.lineTo(bLast.sx, bLast.sy);
+      for (let t = backEdgePts.length - 2; t >= 0; t--) ctx.lineTo(backEdgePts[t].sx, backEdgePts[t].sy);
       ctx.closePath();
+      ctx.clip();
+
+      // Fill with solid random gray stone color
+      const topG = Math.min(255, sc.r + iBright);
+      ctx.fillStyle = `rgb(${topG},${topG},${topG})`;
       ctx.fill();
 
-      // draw chips on front face (subtle darker patches) using style
-      const styleFront = getStepStyle(i);
+      // Top face bounds for detail placement
+      const topMinX = fFirst.sx;
+      const topFaceW = fLast.sx - fFirst.sx || stepW;
+      const topMinY = bFirst.sy;
+      const topFaceH = fFirst.sy - bFirst.sy || depth;
+
+      // Color patches on top (grayscale)
+      for (let pi = 0; pi < style.patches.length; pi++) {
+        const p = style.patches[pi];
+        const px = topMinX + p.ox * topFaceW;
+        const py = topMinY + p.oy * topFaceH;
+        const pw = p.w * topFaceW;
+        const ph = p.h * topFaceH;
+        const gv = Math.max(0, Math.min(255, sc.r + p.bright));
+        ctx.fillStyle = `rgba(${gv},${gv},${gv},${p.a})`;
+        ctx.beginPath();
+        ctx.ellipse(px + pw / 2, py + ph / 2, Math.max(1, pw / 2), Math.max(1, ph / 2), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Stone grain speckles on top (grayscale)
+      for (let si2 = 0; si2 < style.speckles.length; si2++) {
+        const sp = style.speckles[si2];
+        const gv = Math.max(0, Math.min(255, sc.r + sp.bright));
+        ctx.fillStyle = `rgba(${gv},${gv},${gv},${sp.a})`;
+        ctx.beginPath();
+        ctx.arc(topMinX + sp.ox * topFaceW, topMinY + sp.oy * topFaceH, sp.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Cracks on top
+      for (let ci = 0; ci < style.cracks.length; ci++) {
+        const cr = style.cracks[ci];
+        ctx.beginPath();
+        ctx.moveTo(topMinX + cr.startX * topFaceW, topMinY + cr.startY * topFaceH);
+        for (let sg = 0; sg < cr.segs.length; sg++) ctx.lineTo(topMinX + cr.segs[sg].x * topFaceW, topMinY + cr.segs[sg].y * topFaceH);
+        ctx.strokeStyle = `rgba(30,30,30,${cr.a})`;
+        ctx.lineWidth = cr.lineW;
+        ctx.stroke();
+      }
+
+      // Mineral veins on top (lighter gray)
+      for (let vi = 0; vi < style.veins.length; vi++) {
+        const vn = style.veins[vi];
+        ctx.beginPath();
+        ctx.moveTo(topMinX + vn.startX * topFaceW, topMinY + vn.startY * topFaceH);
+        for (let sg = 0; sg < vn.segs.length; sg++) ctx.lineTo(topMinX + vn.segs[sg].x * topFaceW, topMinY + vn.segs[sg].y * topFaceH);
+        const vg = Math.min(255, sc.r + vn.bright);
+        ctx.strokeStyle = `rgba(${vg},${vg},${vg},${vn.a})`;
+        ctx.lineWidth = vn.lineW;
+        ctx.stroke();
+      }
+
+      // Moss patches on top
+      for (let mi = 0; mi < style.moss.length; mi++) {
+        const m = style.moss[mi];
+        const msx = topMinX + m.ox * topFaceW;
+        const msy = topMinY + m.oy * topFaceH;
+        for (let pi = 0; pi < m.pieces.length; pi++) {
+          const pc = m.pieces[pi];
+          ctx.beginPath();
+          ctx.fillStyle = m.colorBase + (pc.pa * m.alpha * style.alpha) + ')';
+          ctx.ellipse(msx + pc.rx, msy + pc.ry, pc.pw, pc.ph, pc.angle, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+
+      // --- FRONT FACE ---
       ctx.save();
-      for (let ci = 0; ci < styleFront.chips.length; ci++) {
-        const c = styleFront.chips[ci];
-        const sx = stepXY.x - camX + c.x + c.w/2;
-        const sy = stepXY.y - camY + c.y + c.h/2;
+      ctx.beginPath();
+      ctx.moveTo(fFirst.sx, fFirst.sy);
+      for (let t = 1; t < frontEdgePts.length; t++) ctx.lineTo(frontEdgePts[t].sx, frontEdgePts[t].sy);
+      ctx.lineTo(btLast.sx, btLast.sy);
+      for (let t = bottomEdgePts.length - 2; t >= 0; t--) ctx.lineTo(bottomEdgePts[t].sx, bottomEdgePts[t].sy);
+      ctx.closePath();
+      ctx.clip();
+
+      const fg = Math.max(0, sc.r - 45 + iBright);
+      ctx.fillStyle = `rgb(${fg},${fg},${fg})`;
+      ctx.fill();
+
+      // Front face color patches (grayscale)
+      for (let pi = 0; pi < style.patches.length; pi++) {
+        const p = style.patches[pi];
+        const px = screenX + p.ox * stepW;
+        const py = screenY + p.oy * effStepH;
+        const pw = p.w * stepW;
+        const ph = p.h * effStepH;
+        const gv = Math.max(0, Math.min(255, fg + p.bright));
+        ctx.fillStyle = `rgba(${gv},${gv},${gv},${p.a})`;
+        ctx.beginPath();
+        ctx.ellipse(px + pw / 2, py + ph / 2, Math.max(1, pw / 2), Math.max(1, ph / 2), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Front face cracks
+      for (let ci = 0; ci < style.cracks.length; ci++) {
+        const cr = style.cracks[ci];
+        ctx.beginPath();
+        ctx.moveTo(screenX + cr.startX * stepW, screenY + cr.startY * effStepH);
+        for (let sg = 0; sg < cr.segs.length; sg++) ctx.lineTo(screenX + cr.segs[sg].x * stepW, screenY + cr.segs[sg].y * effStepH);
+        ctx.strokeStyle = `rgba(25,25,25,${cr.a * 0.8})`;
+        ctx.lineWidth = cr.lineW;
+        ctx.stroke();
+      }
+
+      // Chips on front face
+      for (let ci = 0; ci < style.chips.length; ci++) {
+        const c = style.chips[ci];
+        const cx = screenX + c.x * stepW;
+        const cy = screenY + c.y * effStepH;
+        const cw = c.w * stepW;
+        const ch = c.h * effStepH;
         ctx.save();
-        ctx.translate(sx, sy);
+        ctx.translate(cx + cw / 2, cy + ch / 2);
         ctx.rotate(c.rot || 0);
         ctx.fillStyle = `rgba(20,20,20,${c.alpha})`;
         if (c.type === 'tri') {
           ctx.beginPath();
-          ctx.moveTo(-c.w/2, c.h/2);
-          ctx.lineTo(c.w/2, c.h/2);
-          ctx.lineTo(0, -c.h/2);
+          ctx.moveTo(-cw / 2, ch / 2);
+          ctx.lineTo(cw / 2, ch / 2);
+          ctx.lineTo(0, -ch / 2);
           ctx.closePath();
           ctx.fill();
         } else {
           ctx.beginPath();
-          ctx.arc(0, 0, Math.max(c.w, c.h) / 2, 0, Math.PI * 2);
+          ctx.arc(0, 0, Math.max(cw, ch) / 2, 0, Math.PI * 2);
           ctx.fill();
         }
         ctx.restore();
       }
       ctx.restore();
-      
-  // Step side (darker) - keep solid for definition
-  ctx.fillStyle = i === stepPos ? '#505050' : '#303030';
-  ctx.beginPath();
-  ctx.moveTo(screenX + stepW, screenY);
-  ctx.lineTo(screenX + stepW + depth, screenY - depth);
-  ctx.lineTo(screenX + stepW + depth, screenY + stepH - depth);
-  ctx.lineTo(screenX + stepW, screenY + stepH);
-  ctx.closePath();
-  ctx.fill();
 
-      // Step outlines for definition
-      ctx.strokeStyle = '#808080';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(screenX, screenY, stepW, stepH);
-      
-  // Top outline (always draw for clarity)
-  ctx.beginPath();
-  ctx.moveTo(screenX, screenY);
-  ctx.lineTo(screenX + depth, screenY - depth);
-  ctx.lineTo(screenX + stepW + depth, screenY - depth);
-  ctx.lineTo(screenX + stepW, screenY);
-  ctx.stroke();
-      
-      // Side outline
+      // --- SIDE FACE (right edge) ---
+      const sideG = Math.max(0, sc.r - 65 + iBright);
+      ctx.fillStyle = `rgb(${sideG},${sideG},${sideG})`;
       ctx.beginPath();
-      ctx.moveTo(screenX + stepW, screenY);
-      ctx.lineTo(screenX + stepW + depth, screenY - depth);
-      ctx.lineTo(screenX + stepW + depth, screenY + stepH - depth);
-      ctx.lineTo(screenX + stepW, screenY + stepH);
+      ctx.moveTo(fLast.sx, fLast.sy);
+      ctx.lineTo(bLast.sx, bLast.sy);
+      ctx.lineTo(bLast.sx, bLast.sy + effStepH);
+      ctx.lineTo(btLast.sx, btLast.sy);
+      ctx.closePath();
+      ctx.fill();
+
+      // --- Outlines ---
+      ctx.strokeStyle = 'rgba(50,50,50,0.5)';
+      ctx.lineWidth = 0.8;
+
+      // Top face outline
+      ctx.beginPath();
+      ctx.moveTo(fFirst.sx, fFirst.sy);
+      for (let t = 1; t < frontEdgePts.length; t++) ctx.lineTo(frontEdgePts[t].sx, frontEdgePts[t].sy);
+      ctx.lineTo(bLast.sx, bLast.sy);
+      for (let t = backEdgePts.length - 2; t >= 0; t--) ctx.lineTo(backEdgePts[t].sx, backEdgePts[t].sy);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Front face outline
+      ctx.beginPath();
+      ctx.moveTo(fFirst.sx, fFirst.sy);
+      for (let t = 1; t < frontEdgePts.length; t++) ctx.lineTo(frontEdgePts[t].sx, frontEdgePts[t].sy);
+      ctx.lineTo(btLast.sx, btLast.sy);
+      for (let t = bottomEdgePts.length - 2; t >= 0; t--) ctx.lineTo(bottomEdgePts[t].sx, bottomEdgePts[t].sy);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Side face outline
+      ctx.beginPath();
+      ctx.moveTo(fLast.sx, fLast.sy);
+      ctx.lineTo(bLast.sx, bLast.sy);
+      ctx.lineTo(bLast.sx, bLast.sy + effStepH);
+      ctx.lineTo(btLast.sx, btLast.sy);
+      ctx.closePath();
       ctx.stroke();
 
   // (current-step highlight removed)
@@ -453,16 +678,11 @@ function draw() {
           const sx = wx - camX;
           const sy = wy - camY;
           ctx.fillStyle = `rgba(120,0,0,${s.alpha !== undefined ? s.alpha : 1})`;
-          const pieces = s.pieces || (3 + Math.floor(s.size / 8));
-          for (let k = 0; k < pieces; k++) {
-            // use stored piece offsets if present, otherwise random-ish
-            const rx = s.pieces && s.pieces[k] ? s.pieces[k].rx : ( (Math.random() - 0.5) * s.size * 0.8 );
-            const ry = s.pieces && s.pieces[k] ? s.pieces[k].ry : ( (Math.random() - 0.5) * s.size * 0.4 );
-            const rW = s.pieces && s.pieces[k] ? s.pieces[k].rW : (s.size * (0.5 + Math.random() * 0.6));
-            const rH = s.pieces && s.pieces[k] ? s.pieces[k].rH : (rW * (0.35 + Math.random() * 0.5));
-            const angle = s.pieces && s.pieces[k] ? s.pieces[k].angle : (Math.random() * Math.PI);
+          const pArr = s.piecesData || [];
+          for (let k = 0; k < pArr.length; k++) {
+            const pc = pArr[k];
             ctx.beginPath();
-            ctx.ellipse(sx + rx, sy + ry, rW, rH, angle, 0, Math.PI * 2);
+            ctx.ellipse(sx + pc.rx, sy + pc.ry, pc.rW, pc.rH, pc.angle, 0, Math.PI * 2);
             ctx.fill();
           }
           // small center
@@ -649,7 +869,7 @@ function spawnBloodAtStep(stepIndex) {
           angle: rand() * Math.PI
         });
       }
-      rec.splats.push({ ox, oy, size, pieces, alpha: 1, piecesData: pieceArr });
+      rec.splats.push({ ox, oy, size, alpha: 1, piecesData: pieceArr });
 
       // generate drips for this splat
       const dripCount = Math.floor(rand() * 3);
@@ -676,6 +896,30 @@ function spawnBloodAtStep(stepIndex) {
   }
 }
 
+// Persist a transient blood splat to the per-step stored blood record
+function commitSplatToStep(splat) {
+  const stepXY = getStepXY(splat.stepIndex);
+  if (!stepBlood.has(splat.stepIndex)) {
+    stepBlood.set(splat.stepIndex, { splats: [], drips: [] });
+  }
+  const rec = stepBlood.get(splat.stepIndex);
+  const ox = (splat.wx - stepXY.x) / stepW;
+  const oy = (splat.wy - stepXY.y) / stepH;
+  rec.splats.push({ ox, oy, size: splat.size, alpha: 0.85, piecesData: splat.pieces || [] });
+}
+
+// Persist a transient blood drip to the per-step stored blood record
+function commitDripToStep(drip) {
+  const stepXY = getStepXY(drip.stepIndex);
+  if (!stepBlood.has(drip.stepIndex)) {
+    stepBlood.set(drip.stepIndex, { splats: [], drips: [] });
+  }
+  const rec = stepBlood.get(drip.stepIndex);
+  const ox = (drip.wx - stepXY.x) / stepW;
+  const oy = (drip.startWy - stepXY.y) / stepH;
+  rec.drips.push({ ox, oy, length: drip.length, width: drip.width, alpha: 0.8 });
+}
+
 function updateBloodParticles(camX, camY) {
   // update drops (world-space -> move in world coords)
   for (let i = bloodDrops.length - 1; i >= 0; i--) {
@@ -698,12 +942,26 @@ function updateBloodParticles(camX, camY) {
         const splatWX = p.wx;
         const splatWY = Math.min(frontWY, p.wy);
         const baseSize = Math.max(6, p.r * 2 + Math.random() * 8);
-        bloodSplats.push({ wx: splatWX, wy: splatWY, life: BLOOD_SPLAT_LIFE, alpha: 1, size: baseSize, seed: Math.random() });
+        // Pre-generate stable piece positions for flicker-free rendering
+        const splatRand = mulberry32(Math.floor(splatWX * 100 + splatWY * 37));
+        const pieceCount = 3 + Math.floor(baseSize / 8);
+        const splatPieces = [];
+        for (let pk = 0; pk < pieceCount; pk++) {
+          splatPieces.push({
+            rx: (splatRand() - 0.5) * baseSize * 0.8,
+            ry: (splatRand() - 0.5) * baseSize * 0.4,
+            rW: baseSize * (0.5 + splatRand() * 0.6),
+            rH: baseSize * (0.35 + splatRand() * 0.5),
+            angle: splatRand() * Math.PI
+          });
+        }
+        bloodSplats.push({ wx: splatWX, wy: splatWY, life: BLOOD_SPLAT_LIFE, alpha: 1, size: baseSize, pieces: splatPieces, stepIndex: si });
 
         const dripCount = 1 + Math.floor(Math.random() * 3);
         for (let d = 0; d < dripCount; d++) {
           const dx = splatWX + (Math.random() - 0.5) * baseSize * 0.8;
-          bloodDrips.push({ wx: dx, wy: splatWY + 2, vy: 0.6 + Math.random() * 1.2, length: 0, maxLength: 20 + Math.random() * 60, alpha: 1, width: 1 + Math.random() * 2 });
+          const dw = 1 + Math.random() * 2;
+          bloodDrips.push({ wx: dx, wy: splatWY + 2, startWy: splatWY + 2, vy: 0.6 + Math.random() * 1.2, length: 0, maxLength: 20 + Math.random() * 60, alpha: 1, width: dw, maxWidth: dw + 1 + Math.random() * 2, stepIndex: si });
         }
 
         bloodDrops.splice(i, 1);
@@ -719,17 +977,27 @@ function updateBloodParticles(camX, camY) {
     const s = bloodSplats[i];
     s.life--;
     s.alpha = Math.max(0, s.life / BLOOD_SPLAT_LIFE);
-    if (s.life <= 0) bloodSplats.splice(i, 1);
+    if (s.life <= 0) {
+      // Persist to step blood before removing
+      if (s.stepIndex !== undefined) commitSplatToStep(s);
+      bloodSplats.splice(i, 1);
+    }
   }
 
-  // update drips: grow length, fall, and fade (world-space)
+  // update drips: grow length with viscous deceleration, spread width, persist when done
   for (let i = bloodDrips.length - 1; i >= 0; i--) {
     const d = bloodDrips[i];
-    d.vy += 0.12;
-    d.length += d.vy;
-    d.wy += d.vy;
-    d.alpha -= 0.005;
-    if (d.length >= d.maxLength || d.alpha <= 0) bloodDrips.splice(i, 1);
+    d.vy *= 0.96; // viscous deceleration
+    d.length = Math.min(d.length + Math.max(0.1, d.vy), d.maxLength);
+    // Spread width gradually
+    if (d.maxWidth && d.width < d.maxWidth) d.width += 0.03;
+    // Fade slowly once near max length
+    if (d.length >= d.maxLength * 0.95) d.alpha -= 0.015;
+    if (d.alpha <= 0) {
+      // Persist to step blood before removing
+      if (d.stepIndex !== undefined) commitDripToStep(d);
+      bloodDrips.splice(i, 1);
+    }
   }
 
   // draw drops (convert world->screen)
@@ -743,21 +1011,19 @@ function updateBloodParticles(camX, camY) {
     ctx.fill();
   }
 
-  // draw splats
+  // draw splats (using pre-generated stable piece positions)
   for (let i = 0; i < bloodSplats.length; i++) {
     const s = bloodSplats[i];
     const sx = s.wx - camX;
     const sy = s.wy - camY;
     ctx.fillStyle = `rgba(120,0,0,${s.alpha})`;
-    const pieces = 3 + Math.floor(s.size / 8);
-    for (let k = 0; k < pieces; k++) {
-      const rx = (Math.random() - 0.5) * s.size * 0.8;
-      const ry = (Math.random() - 0.5) * s.size * 0.4;
-      const rW = s.size * (0.5 + Math.random() * 0.6);
-      const rH = rW * (0.35 + Math.random() * 0.5);
-      ctx.beginPath();
-      ctx.ellipse(sx + rx, sy + ry, rW, rH, Math.random() * Math.PI, 0, Math.PI * 2);
-      ctx.fill();
+    if (s.pieces) {
+      for (let k = 0; k < s.pieces.length; k++) {
+        const pc = s.pieces[k];
+        ctx.beginPath();
+        ctx.ellipse(sx + pc.rx, sy + pc.ry, pc.rW, pc.rH, pc.angle, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.beginPath();
     ctx.fillStyle = `rgba(90,0,0,${Math.max(0.5, s.alpha)})`;
@@ -765,11 +1031,11 @@ function updateBloodParticles(camX, camY) {
     ctx.fill();
   }
 
-  // draw drips (world->screen)
+  // draw drips (world->screen, using fixed startWy origin)
   for (let i = 0; i < bloodDrips.length; i++) {
     const d = bloodDrips[i];
     const sx = d.wx - camX;
-    const sy = d.wy - camY;
+    const sy = (d.startWy || d.wy) - camY;
     ctx.beginPath();
     ctx.strokeStyle = `rgba(110,10,10,${Math.max(0, d.alpha)})`;
     ctx.lineWidth = Math.max(1, d.width);
@@ -791,6 +1057,7 @@ document.getElementById('btnReset').addEventListener('click', resetGame);
 let stepInterval = null;
 let holdTimer = null;
 let isHolding = false;
+let mouseIsDown = false;  // track raw button state to avoid spurious events
 
 function startHoldDetection() {
   if (holdTimer) return; // Prevent multiple timers
@@ -800,16 +1067,29 @@ function startHoldDetection() {
   }, 300); // 300ms to detect hold
 }
 
+// Called only on deliberate release (mouseup / touchend) – may trigger single-step climb
 function stopHoldDetection() {
   if (holdTimer) {
     clearTimeout(holdTimer);
     holdTimer = null;
   }
   if (!isHolding) {
-    // If not holding, it was a single click/tap
+    // Quick release before 300ms → single click / tap
     climbStep();
   }
   isHolding = false;
+  mouseIsDown = false;
+  stopContinuousStep();
+}
+
+// Called on cancel-like events (mouseleave, blur) – cleans up without climbing
+function cancelHoldDetection() {
+  if (holdTimer) {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+  }
+  isHolding = false;
+  mouseIsDown = false;
   stopContinuousStep();
 }
 
@@ -838,20 +1118,28 @@ canvas.addEventListener('touchend', function(e) {
   stopHoldDetection();
 }, { passive: false });
 
-// Mouse events
+canvas.addEventListener('touchcancel', function(e) {
+  e.preventDefault();
+  cancelHoldDetection();
+}, { passive: false });
+
+// Mouse events – use document-level mouseup so we catch release even outside canvas
 canvas.addEventListener('mousedown', function(e) {
   e.preventDefault();
+  mouseIsDown = true;
   startHoldDetection();
 });
 
-canvas.addEventListener('mouseup', function(e) {
+document.addEventListener('mouseup', function(e) {
+  if (!mouseIsDown) return; // ignore stray mouseup events
   e.preventDefault();
   stopHoldDetection();
 });
 
 canvas.addEventListener('mouseleave', function(e) {
-  // Stop if mouse leaves canvas while holding
-  stopHoldDetection();
+  // Only cancel (no climb) if mouse left while button is held.
+  // This prevents accidental step-up when dragging mouse off canvas.
+  if (mouseIsDown) cancelHoldDetection();
 });
 
 // Keyboard controls (keep for desktop)
