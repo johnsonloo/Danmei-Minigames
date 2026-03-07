@@ -12,6 +12,19 @@
         .score-display {
             border-color: #71b280;
         }
+        .score-group {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .credit-text {
+            color: rgba(255, 255, 255, 0.75);
+            font-size: 0.75rem;
+            font-style: italic;
+            text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+            white-space: nowrap;
+            pointer-events: none;
+        }
     </style>
 </head>
 <body>
@@ -25,9 +38,12 @@
                 </svg>
                 Back
             </a>
-            <div class="score-display">
-                <span class="score-icon">🥒</span>
-                <span id="score">0</span>
+            <div class="score-group">
+                <span class="credit-text">Credit: @risaruru_</span>
+                <div class="score-display">
+                    <span class="score-icon">🥒</span>
+                    <span id="score">0</span>
+                </div>
             </div>
         </div>
         
